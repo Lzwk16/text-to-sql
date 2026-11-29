@@ -39,18 +39,24 @@ flowchart TD
     DEC --> END2([END])
 ```
 
-- `generate_sql` builds a prompt from the question and the schema of the request's database, then asks the LLM for one query. If the request cannot be answered read-only (a write, or off-topic), the model answers `CANNOT_ANSWER` and the graph ends at `decline` without running anything.
+- `generate_sql` builds a prompt from the question and the schema of the
+  request's database, then asks the LLM for one query. If the request cannot be
+  answered read-only (a write, or off-topic) process from the database tables, the model answers `CANNOT_ANSWER`
+  and the graph ends at `decline` without running anything.
 - `execute_sql` checks the query with the guardrail, runs it, and sets an error on a guardrail failure, a SQLite error or an empty result. The router then retries with that error text added to the prompt, up to `agent_loop.max_attempts` (default 3).
 - `postprocess` applies the optional numeric converters before `summarize`, so the written answer and the table agree.
 - `summarize` writes the answer from at most 20 result rows. Conversation history is kept per `thread_id` in a SQLite checkpoint file.
 
-Read-only safety is layered, and the prompt is never the security boundary:
+Safety and Security checks:
 
-1. **Guardrail** (`guardrails.py`, sqlglot): exactly one `SELECT` or `UNION`, no write or DDL statements, and `LIMIT` injected or capped at `guardrails.max_rows`.
-2. **Read-only connection** (`executor.py`): SQLite opened with `mode=ro` and a query timeout.
-3. **Upload validation** (`db_registry.py`): allowed suffix, SQLite magic header and size are checked, and the file is stored under a random name.
+1. **Guardrails** (`guardrails.py`, sqlglot): Read-only access is allowed either
+   via `SELECT` or `UNION`. No write or DDL statements is allowed.
+2. **Read-only connection** (`executor.py`): Connection to SQlite database files
+   are read-only, and long-running queries are stopped.
+3. **Upload validation** (`db_registry.py`): DB file uploads must be of allowed
+   format and within size limits
 
-Schema context depends on database size. Databases with 8 tables or fewer send the full schema. Larger ones use a hybrid FAISS (semantic) and BM25 (keyword) retriever, then add foreign-key neighbours of the matches. Each database has its own cache and index, keyed by `db_id`.
+**Schema context**: the model needs to know which tables exist before it can write SQL. For small databases (8 tables or fewer), it gets every table. For bigger ones, sending everything would be too much, so the app looks for the tables most related to the question. It searches two ways: by meaning (FAISS) and by matching words (BM25). It also adds any tables linked to those matches, so joins still work. Each database keeps its own search index, so results from one database never mix with another's.
 
 Repository layout:
 
@@ -121,9 +127,11 @@ Edit `utils/config.yaml` for everything else:
 | `checkpoint_db` | SQLite file for conversation history. |
 | `postprocess` | `default_enabled` converters and per-converter settings: currency rates, unit targets, duration target, date order. |
 
-Uploaded files survive a server restart: at startup the server re-registers files in `uploads.dir`, so existing `db_id` values keep working, and deletes any older than `ttl_hours`. The same cleanup runs every `cleanup_interval_min` minutes and after each upload. An upload counts as expired `ttl_hours` after it was last used (any schema or chat request) or saved, whichever is later. Last use is tracked in memory only, so after a restart the age falls back to when the file was saved.
+Uploaded databases aren't lost when the server restarts. On startup, the server reloads them from `uploads.dir`, so existing `db_id` values still work.
 
-The embedding model downloads on first use, and only when a database has more than `full_schema_max_tables` tables.
+An upload is deleted once it hasn't been used for `ttl_hours`. Any schema or chat request counts as use. The cleanup runs at startup, after each upload, and every `cleanup_interval_min minutes`. The server only remembers last use until it restarts, so after a restart each file's age is counted from when it was uploaded.
+
+Embedding model is only needed for databases with more than `full_schema_max_tables` tables. It downloads the first time one of those is used.
 
 ## Usage
 
@@ -146,8 +154,6 @@ curl -X POST http://127.0.0.1:8000/chat \
   -d '{"message": "How many rows are in each table?"}'
 ```
 
-**Follow-up questions.** Within one conversation you can refer back to earlier questions: "Now only Orchard", "And how many bookings does it have?". The model is shown your last few questions with the SQL that answered them (never the result rows). A new conversation, or loading another database, starts with no history. Set `agent_loop.history_turns` in `utils/config.yaml` to change how many turns are shown, or `0` to turn it off.
-
 **Conversions.** Some databases store values as text: `USD$ 12.30`, `5 kg`, `2h 30m`, `1.2K`, `05/10/1973`. Converters turn them into plain numbers (or ISO 8601 dates) so sums, averages, sorting and comparisons are correct. Conversions are off by default. Choose them in the sidebar, or send `"conversions": ["auto"]` to `/chat`.
 
 | Converter | Reads | Converts to |
@@ -158,10 +164,10 @@ curl -X POST http://127.0.0.1:8000/chat \
 | `numbers` | `1,234.50`, `1.2K`, `3M`, `(123)` | plain numbers |
 | `datetime` | `05/10/1973`, `01/01/2023 0:00`, `12 Mar 2024` | ISO 8601 text (`1973-10-05`) |
 
-- **Auto-detect** (`"auto"`) scans up to 200 sampled values of every text column once per database and turns on only the converters that recognise a column. The sidebar lists the detected columns. Databases without such columns are unaffected.
-- **They also work inside the SQL.** Each enabled converter is available to the model as a SQLite function (`convert_currency`, `convert_units`, `convert_durations`, `convert_numbers`, `convert_datetime`), and the prompt tells the model which columns to use it on. If the model aggregates, sorts or compares a detected column raw, the query is sent back for a retry, because comparing text such as `31/08/2023 9:58` gives wrong answers that look right.
-- **Settings.** Pick target units, the currency, the duration unit and the date order (day first or month first) in the sidebar, or send `"conversion_options": {"units": {"length": "mi"}}`. See `GET /conversions` for the choices.
-- Conversions change only returned values and never your database. Ambiguous values are left alone: a column that mixes day-first and month-first dates is not converted, and a lone `5 m` is metres, not minutes.
+- **Auto-detect** `("auto")`: the first time a database is used, the app checks a sample of up to 200 values from each text column to find messy data, such as prices, measurements, durations, numbers or dates stored as text. It only turns on the converters that match something it found, and the sidebar shows which columns were detected. A database with no such columns works the same as before.
+- **Works inside queries**: each converter is also a SQL function the model can call (`convert_currency`, `convert_units`, `convert_durations`, `convert_numbers`, `convert_datetime`), and the prompt tells it which columns need one. If the model sorts, compares or totals one of these columns without converting it first, the query is rejected and the model tries again. Text like `31/08/2023 9:58` sorts alphabetically rather than by date, so the results would be wrong without looking wrong.
+- **Settings**: choose the units, currency, duration unit and date order (day first or month first) in the sidebar, or through the API, for example `"conversion_options"`: `{"units": {"length": "mi"}}`. `GET /conversions` lists the options.
+- **Safe by default**: conversions only change the values in the results. Your database is never modified. Anything unclear is left as it is: a column that mixes day-first and month-first dates isn't converted, and a bare 5 m is read as 5 metres, not 5 minutes.
 
 **Privacy.** Groq is a cloud API. The schema, sample rows (`retrieval.sample_limit`) and up to 20 result rows are sent to it. Do not upload data you cannot share with a third party.
 
