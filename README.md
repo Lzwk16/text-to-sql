@@ -157,6 +157,7 @@ docker compose down                  # stop; add -v to also delete uploads and h
 - Both ports are bound to `127.0.0.1`. The API has no authentication, and anyone who can reach the UI can upload data that is sent to Groq. Put an authenticating proxy in front before exposing either service beyond your machine.
 - The API runs a single worker, and you should run a single replica. Uploads and schema caches are held per process, so a `db_id` uploaded to one process doesn't exist in another.
 - The embedding model is downloaded when the image is built. If you change `retrieval.embedding_model`, update `ARG EMBEDDING_MODEL` in the `Dockerfile` to match (`tests/test_docker_files.py` checks this).
+- CI (`.github/workflows/docker.yml`) runs the tests, then builds the image and checks it with `docker compose`: health, permissions, volumes, UI-to-API. If the repository has a `GROQ_API_KEY` Actions secret, it also asks one real question about the sample database. That sends the sample's schema and a few sample rows to Groq and uses a little of your quota on every run. Without the secret (including PRs from forks) that step is skipped.
 - On Linux, torch is installed from PyTorch's CPU-only index (`[tool.uv.sources]` in `pyproject.toml`), which keeps several GB of CUDA libraries out of the image.
 
 1. Open the Streamlit page, upload a `.db`, `.sqlite` or `.sqlite3` file in the sidebar and click **Load database**. Skip this step to use the sample database.

@@ -43,6 +43,10 @@ jobs:
   docker:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # `secrets` can't be used in a step's `if:`, so expose only whether it is set.
+      # Empty on PRs from forks (GitHub withholds secrets), so that step is skipped.
+      HAS_GROQ_KEY: ${{ secrets.GROQ_API_KEY != '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -127,6 +131,26 @@ jobs:
           docker compose restart api
           docker compose up -d --no-build --wait --wait-timeout 120
           curl -fsS "http://127.0.0.1:8000/schema?db_id=$db_id" | jq -e '.tables | length > 0'
+
+      # The real key is written only now, after the build, so it can never reach an
+      # image layer or the shared build cache. Only api is recreated to read it.
+      # Sends the sample db's schema and up to 3 sample rows per table to Groq.
+      - name: Real question answered by Groq (skipped without GROQ_API_KEY secret)
+        if: env.HAS_GROQ_KEY == 'true'
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          printf 'GROQ_API_KEY=%s\n' "$GROQ_API_KEY" > .env
+          docker compose up -d --no-build --force-recreate --wait --wait-timeout 120 api
+          resp=$(curl -fsS --max-time 150 -X POST http://127.0.0.1:8000/chat \
+            -H "Content-Type: application/json" \
+            -d '{"message": "How many rows are in each table?"}')
+          summary=$(echo "$resp" | jq '{answer, sql, attempts, failed, declined, rows: (.rows | length)}')
+          echo "$summary"
+          { echo "### Groq smoke test"; echo '```json'; echo "$summary"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          echo "$resp" | jq -e '.failed == false and .declined == false
+            and (.sql | length) > 0 and (.rows | length) > 0' > /dev/null \
+            || { echo "::error::/chat did not return a successful answer"; exit 1; }
 
       - name: Container logs
         if: failure()
