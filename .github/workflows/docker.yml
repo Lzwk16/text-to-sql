@@ -77,7 +77,8 @@ jobs:
           docker run --rm --entrypoint sh text-to-sql:latest -c '
             set -e
             test ! -e /app/.env || { echo "::error::.env is in the image"; exit 1; }
-            test -z "$(ls -A /app/temp_uploads /app/data)" \
+            # find, not ls -A: ls prints a "dir:" header per directory even when empty
+            test -z "$(find /app/temp_uploads /app/data -mindepth 1 -print -quit)" \
               || { echo "::error::uploads or checkpoints are in the image"; exit 1; }
             test -f /app/db/noshow.db || { echo "::error::sample db missing"; exit 1; }
           '
