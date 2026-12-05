@@ -1,0 +1,65 @@
+# Backend + UI from one image.  Usage:
+#   echo "GROQ_API_KEY=..." >> .env
+#   docker compose up --build        ->  UI on http://127.0.0.1:8501
+#
+# Ports are bound to 127.0.0.1: the API has no authentication, and anyone who can
+# reach the UI can upload data that is sent to Groq and spend your Groq quota.
+# Put an authenticating proxy in front before exposing either beyond this machine.
+
+services:
+  api:
+    build: .
+    image: text-to-sql:latest
+    env_file: .env
+    ports:
+      - "127.0.0.1:8000:8000" # for curl / debugging; the UI talks to api:8000 directly
+    volumes:
+      - uploads:/app/temp_uploads # uploaded databases (reloaded on restart)
+      - checkpoints:/app/data # conversation history (checkpoint_db)
+    restart: unless-stopped
+    # Keep a single replica: uploads and caches are per process (see Dockerfile).
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 4G
+
+  ui:
+    build: . # same image as api (fully cached); stops compose trying to pull it
+    image: text-to-sql:latest
+    depends_on:
+      api:
+        condition: service_healthy
+    command:
+      - streamlit
+      - run
+      - app.py
+      - --server.address=0.0.0.0
+      - --server.port=8501
+      - --server.headless=true
+      - --browser.gatherUsageStats=false
+    environment:
+      API_BASE_URL: http://api:8000
+    ports:
+      - "127.0.0.1:8501:8501"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request as u; u.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=4)"
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      start_interval: 2s
+      retries: 3
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+
+volumes:
+  uploads:
+  checkpoints:

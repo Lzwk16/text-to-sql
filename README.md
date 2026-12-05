@@ -131,7 +131,7 @@ Uploaded databases aren't lost when the server restarts. On startup, the server 
 
 An upload is deleted once it hasn't been used for `ttl_hours`. Any schema or chat request counts as use. The cleanup runs at startup, after each upload, and every `cleanup_interval_min minutes`. The server only remembers last use until it restarts, so after a restart each file's age is counted from when it was uploaded.
 
-Embedding model is only needed for databases with more than `full_schema_max_tables` tables. It downloads the first time one of those is used.
+Embedding model is only needed for databases with more than `full_schema_max_tables` tables. It downloads the first time one of those is used (the Docker image includes it already).
 
 ## Usage
 
@@ -141,6 +141,23 @@ uv run streamlit run app.py          # UI, in a second terminal
 ```
 
 Run both commands from the repository root, because the paths in `utils/config.yaml` are relative to it.
+
+### Docker
+
+Needs a Docker engine (Docker Desktop, OrbStack or Colima) and `GROQ_API_KEY` in `.env`.
+
+```bash
+docker compose up --build            # UI on http://127.0.0.1:8501, API on :8000
+docker compose down                  # stop; add -v to also delete uploads and history
+```
+
+- One image runs both services: `api` (uvicorn) and `ui` (Streamlit, which reaches the backend at `http://api:8000`). The UI waits for the API's health check before it starts.
+- `GROQ_API_KEY` is read from `.env` when the container starts and is never copied into the image. `.dockerignore` also keeps out `temp_uploads/`, `data/` and every database except the sample `db/noshow.db`.
+- Uploaded databases and conversation history are stored in the named volumes `uploads` and `checkpoints`, so they survive restarts and rebuilds.
+- Both ports are bound to `127.0.0.1`. The API has no authentication, and anyone who can reach the UI can upload data that is sent to Groq. Put an authenticating proxy in front before exposing either service beyond your machine.
+- The API runs a single worker, and you should run a single replica. Uploads and schema caches are held per process, so a `db_id` uploaded to one process doesn't exist in another.
+- The embedding model is downloaded when the image is built. If you change `retrieval.embedding_model`, update `ARG EMBEDDING_MODEL` in the `Dockerfile` to match (`tests/test_docker_files.py` checks this).
+- On Linux, torch is installed from PyTorch's CPU-only index (`[tool.uv.sources]` in `pyproject.toml`), which keeps several GB of CUDA libraries out of the image.
 
 1. Open the Streamlit page, upload a `.db`, `.sqlite` or `.sqlite3` file in the sidebar and click **Load database**. Skip this step to use the sample database.
 2. Ask a question in the chat box. The page shows the answer, the results table, a CSV download, and an expander with the generated SQL and every attempt.
