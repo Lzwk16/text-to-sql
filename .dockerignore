@@ -1,0 +1,33 @@
+# Secrets: GROQ_API_KEY is passed at runtime (docker-compose env_file), never baked in
+.env
+.env.*
+
+# Local environments and caches
+.venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+.mypy_cache
+*.egg-info
+.DS_Store
+
+# Runtime state: users' uploaded databases and conversation checkpoints
+temp_uploads
+data
+
+# Databases: only the sample used by default_db goes into the image
+db/*
+!db/noshow.db
+
+# Not needed at runtime
+.git
+.github
+tests
+docs
+.pre-commit-config.yaml
+.flake8
+CLAUDE.md
+Dockerfile
+docker-compose.yml
+.dockerignore
