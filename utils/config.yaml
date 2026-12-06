@@ -32,6 +32,12 @@ uploads:
 
 checkpoint_db: "data/checkpoints.db"
 
+# JSON log lines on stdout: one "request" event per HTTP request, one "chat" event
+# per /chat (ids, attempts, outcome, row count, per-step timings).
+logging:
+   level: "INFO"
+   log_questions: false # true adds the question and SQL to "chat" events (user data)
+
 # Optional, non-mutating conversion of numbers stored as text in result columns.
 # Each converter below auto-detects its own columns and does nothing when a
 # result has none, so it is safe on any database.

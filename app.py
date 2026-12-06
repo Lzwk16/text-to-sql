@@ -133,6 +133,10 @@ def render(turn: dict) -> None:
         st.code(turn.get("sql", ""), language="sql")
         for line in turn.get("trace", []):
             st.text(line)
+        if timings := turn.get("timings"):
+            total = sum(t["ms"] for t in timings)
+            steps = " → ".join(f"{t['step']} {t['ms']:.0f} ms" for t in timings)
+            st.caption(f"Timings ({total / 1000:.1f} s): {steps}")
 
 
 for h in ss.history:

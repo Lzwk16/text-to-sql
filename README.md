@@ -125,6 +125,7 @@ Edit `utils/config.yaml` for everything else:
 | `agent_loop` | `max_attempts`: SQL generation attempts per question. `history_turns`: earlier turns shown to the model for follow-up questions (default 5, `0` turns it off). |
 | `uploads` | `dir`, `max_mb`, `ttl_hours` (uploads unused for this long are deleted), `cleanup_interval_min` (how often the server checks for expired uploads). |
 | `checkpoint_db` | SQLite file for conversation history. |
+| `logging` | `level` (default `INFO`) and `log_questions` (default `false`). See Logging below. |
 | `postprocess` | `default_enabled` converters and per-converter settings: currency rates, unit targets, duration target, date order. |
 
 Uploaded databases aren't lost when the server restarts. On startup, the server reloads them from `uploads.dir`, so existing `db_id` values still work.
@@ -157,7 +158,7 @@ docker compose down                  # stop; add -v to also delete uploads and h
 - Both ports are bound to `127.0.0.1`. The API has no authentication, and anyone who can reach the UI can upload data that is sent to Groq. Put an authenticating proxy in front before exposing either service beyond your machine.
 - The API runs a single worker, and you should run a single replica. Uploads and schema caches are held per process, so a `db_id` uploaded to one process doesn't exist in another.
 - The embedding model is downloaded when the image is built. If you change `retrieval.embedding_model`, update `ARG EMBEDDING_MODEL` in the `Dockerfile` to match (`tests/test_docker_files.py` checks this).
-- CI (`.github/workflows/docker.yml`) runs the tests, then builds the image and checks it with `docker compose`: health, permissions, volumes, UI-to-API. If the repository has a `GROQ_API_KEY` Actions secret, it also asks one real question about the sample database. That sends the sample's schema and a few sample rows to Groq and uses a little of your quota on every run. Without the secret (including PRs from forks) that step is skipped.
+- CI (`.github/workflows/ci.yml`) runs the tests, then builds the image and checks it with `docker compose`: health, permissions, volumes, UI-to-API. If the repository has a `GROQ_API_KEY` Actions secret, it also asks one real question about the sample database. That sends the sample's schema and a few sample rows to Groq and uses a little of your quota on every run. Without the secret (including PRs from forks) that step is skipped.
 - On Linux, torch is installed from PyTorch's CPU-only index (`[tool.uv.sources]` in `pyproject.toml`), which keeps several GB of CUDA libraries out of the image.
 
 1. Open the Streamlit page, upload a `.db`, `.sqlite` or `.sqlite3` file in the sidebar and click **Load database**. Skip this step to use the sample database.
@@ -235,7 +236,46 @@ Lists the tables of a database. An unknown `db_id` returns 404.
 Runs the agent for one question. An unknown `db_id` returns 404, an unknown conversion name returns 400, and a workflow error returns 500.
 
 - **Request Body / Inputs**: `{"message": str, "thread_id": str?, "db_id": str?, "conversions": [str]?, "conversion_options": {name: {key: value}}?}`. Names are `auto` or converter names; omit `conversions` to use `postprocess.default_enabled`. An invalid name, option or value returns 400.
-- **Response / Expected Output**: `{"thread_id", "answer", "sql", "columns", "rows", "truncated", "failed", "declined", "conversions_applied": [{"column", "converter", "detail"}], "attempts", "trace"}`
+- **Response / Expected Output**: `{"thread_id", "answer", "sql", "columns", "rows", "truncated", "failed", "declined", "conversions_applied": [{"column", "converter", "detail"}], "attempts", "trace", "timings": [{"step", "ms"}]}`. `timings` lists each graph step run for this question in order, retries included.
+
+## Logging
+
+The API writes one JSON object per line to stdout, which `docker compose logs` and AWS CloudWatch collect as-is.
+
+Every event from one request carries that request's `request_id`, and `/chat` events also carry `thread_id`, so one filter on `request_id` shows a whole question from start to finish.
+
+| Event | When | Main fields |
+|---|---|---|
+| `request` | every HTTP request | `method`, `path`, `status`, `duration_ms` |
+| `step` | every time a graph step runs | `step`, `ms`, `outcome`, plus the step's details (below) |
+| `route` | every routing decision | `from`, `decision` (`execute_sql`, `decline`, `retry`, `postprocess`, `give_up`), and for retries `attempt` and `max_attempts` |
+| `chat` | every answered `/chat` | `db_id`, `attempts`, `failed`, `declined`, `rows` (the count only, never the values), `timings` |
+| `error` | `/chat` fails with an exception | `error_type` |
+| `startup` | API starts | model, provider, `max_attempts`, `history_turns`, `log_questions`, `uploads` restored |
+| `upload` | every upload | `outcome` (`accepted`/`rejected`), `reason` (`suffix`, `size`, `header`, `unreadable`), `size_mb`, `db_id` |
+| `cleanup` | expired uploads deleted | `removed` |
+| `schema_cache` | a database's schema is read for the first time | `tables`, `mode` (`full` or `hybrid` retrieval), `build_ms` |
+| `embedding_model_load` | the embedding model loads (first large database) | `model`, `ms` |
+
+`outcome` values for `step` events:
+
+| Step | Outcomes | Details |
+|---|---|---|
+| `generate_sql` | `sql_generated`, `declined`, `declined_after_full_schema` | `schema` (`full`/`partial`), `tables_shown`, `tables_total`, `history_turns`, `hint_columns`, `is_retry`, `full_schema_retry`, `llm_ms` |
+| `execute_sql` | `ok`, `guardrail_rejected`, `raw_converted_column`, `sqlite_error`, `timeout`, `empty_result`, `conversion_error` | `attempt`, `rows`, `truncated`, `error_type` |
+| `postprocess` | `converted`, `nothing_to_convert` | `converted` (column and converter names) |
+| `summarize` | `ok` | `llm_ms`, `row_cap_note`, `history_saved`, `history_skipped_reason` |
+| `decline` / `give_up` | `declined` / `gave_up` | `attempts` |
+
+Any step that raises logs `outcome: "exception"` with its `error_type`.
+
+Every response carries an `X-Request-ID` header holding the same ID as its log lines. If the caller sends its own `X-Request-ID` (for example a load balancer), it is reused when it is 1–64 letters, digits, `.`, `_` or `-`. Anything else is replaced with a new ID, so client-supplied text never reaches the logs unchecked.
+
+Questions, SQL and error messages (SQLite errors quote the query) are **not** logged by default, because they describe the user's data. Result values are never logged. Set `logging.log_questions: true` to add the question and SQL to `chat` events and the SQL and error text to `step` events, for example while debugging locally.
+
+In CI, the docker job prints the API's JSON lines on every run (step "API log lines"), and the Groq smoke test's summary includes the step timings.
+
+The UI shows the same per-step timings under each answer's **Generated SQL and attempts** expander.
 
 ## Known limitations
 

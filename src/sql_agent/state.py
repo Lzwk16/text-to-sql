@@ -25,3 +25,4 @@ class AgentState(TypedDict, total=False):
     conversion_options: Dict[str, Dict[str, str]]  # per-converter settings chosen
     conversions_applied: List[Dict[str, str]]  # columns actually converted
     trace: List[str]  # human-readable log of each attempt
+    timings: List[Dict[str, Any]]  # [{"step", "ms"}] per node run this turn

@@ -7,10 +7,12 @@ tables are never dropped. Every index is private to one database.
 
 import re
 import threading
+import time
 from typing import Dict, List, Optional
 
 from src.sql_agent.postprocess.base import Converter, Detected
 from src.sql_agent.postprocess.detect import detect_columns
+from utils import request_log
 from utils.schema import TableInfo, introspect
 
 
@@ -52,7 +54,17 @@ class SchemaProvider:
     def tables(self, db_id: str, db_path: str) -> List[TableInfo]:
         with self._lock:
             if db_id not in self._tables:
-                self._tables[db_id] = introspect(db_path, self.sample_limit)
+                start = time.perf_counter()
+                tables = introspect(db_path, self.sample_limit)
+                self._tables[db_id] = tables
+                full = len(tables) <= self.full_schema_max_tables
+                request_log.log_event(
+                    "schema_cache",
+                    db_id=db_id,
+                    tables=len(tables),
+                    mode="full" if full else "hybrid",
+                    build_ms=round((time.perf_counter() - start) * 1000, 1),
+                )
             return self._tables[db_id]
 
     def _build_retriever(self, db_id: str, tables: List[TableInfo]):
@@ -64,7 +76,13 @@ class SchemaProvider:
         from langchain_huggingface import HuggingFaceEmbeddings
 
         if self._embeddings is None:
+            start = time.perf_counter()
             self._embeddings = HuggingFaceEmbeddings(model_name=self.embedding_model)
+            request_log.log_event(
+                "embedding_model_load",
+                model=self.embedding_model,
+                ms=round((time.perf_counter() - start) * 1000, 1),
+            )
         docs = [
             Document(page_content=t.render(), metadata={"table": t.name})
             for t in tables

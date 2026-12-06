@@ -1,6 +1,7 @@
 """Graph nodes: generate -> validate+execute -> (retry | summarize)."""
 
 import re
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -22,6 +23,7 @@ from src.sql_agent.postprocess import (
 from src.sql_agent.postprocess.base import Applied, Converter, Detected
 from src.sql_agent.retriever import SchemaProvider
 from src.sql_agent.state import AgentState
+from utils import request_log
 from utils.helpers import clean_sql_output
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
@@ -308,6 +310,8 @@ class AgentNodes:
                 "retry_feedback", sql=state.get("sql", ""), error=state["error"]
             )
 
+        llm_ms: List[float] = []
+
         async def ask(schema_text: str, conversion_hints: str) -> str:
             prompt = self.prompt_template.format(
                 question=question,
@@ -316,20 +320,42 @@ class AgentNodes:
                 conversion_hints=conversion_hints,
                 history=history,
             )
+            start = time.perf_counter()
             response = await self.llm.ainvoke([HumanMessage(content=prompt)])
+            llm_ms.append(round((time.perf_counter() - start) * 1000, 1))
             return _THINK_RE.sub("", str(response.content))
 
+        partial = self.schema.is_partial(key, db_path)
+        shown_names = {t.name for t in shown}
+        details = {
+            "schema": "partial" if partial else "full",
+            "tables_shown": len(shown),
+            "tables_total": len(self.schema.tables(key, db_path)),
+            "history_turns": len(turns),
+            "hint_columns": sum(1 for d in detected if d.table in shown_names),
+            "is_retry": bool(state.get("error")),
+            "full_schema_retry": False,
+        }
         text = await ask(db_schema, hints)
-        if DECLINE_TOKEN in text.upper() and self.schema.is_partial(key, db_path):
+        if DECLINE_TOKEN in text.upper() and partial:
             # Retrieval may have hidden the needed tables; retry once with all
             # of them (new information) before telling the user we can't help.
             full = self.schema.full_schema(key, db_path)
             if full is not None:
                 all_tables = {t.name for t in self.schema.tables(key, db_path)}
+                details["full_schema_retry"] = True
                 text = await ask(full, self._hints(converters, detected, all_tables))
+        details["llm_ms"] = llm_ms
         if DECLINE_TOKEN in text.upper():
+            retried = details["full_schema_retry"]
+            label = "declined_after_full_schema" if retried else "declined"
+            request_log.set_outcome(label, **details)
             return {"question": question, "sql": "", "declined": True}
-        return {"question": question, "sql": clean_sql_output(text), "declined": False}
+        sql = clean_sql_output(text)
+        request_log.set_outcome(
+            "sql_generated", **details, **request_log.private(sql=sql)
+        )
+        return {"question": question, "sql": sql, "declined": False}
 
     async def execute_sql(self, state: AgentState) -> dict:
         attempts = state.get("attempts", 0) + 1
@@ -337,35 +363,53 @@ class AgentNodes:
         sql = state.get("sql", "")
         db_path = str(self.registry.resolve(state.get("db_id")))
 
-        def fail(msg: str) -> dict:
+        def fail(outcome: str, msg: str, exc: Optional[Exception] = None) -> dict:
             trace.append(f"Attempt {attempts}: {msg}\n{sql}")
+            request_log.set_outcome(
+                outcome,
+                attempt=attempts,
+                **({"error_type": type(exc).__name__} if exc else {}),
+                **request_log.private(error=msg, sql=sql),
+            )
             return {"attempts": attempts, "error": msg, "trace": trace}
 
         try:
             safe_sql = enforce_sql_guardrails(sql, self.max_rows)
         except GuardrailError as exc:
-            return fail(f"Guardrail: {exc}")
+            return fail("guardrail_rejected", f"Guardrail: {exc}", exc)
 
         try:
             converters, detected = self._active(state)
         except Exception as exc:
-            return fail(f"Execution error: {exc}")
+            return fail("conversion_error", f"Execution error: {exc}", exc)
         raw_problem = self._raw_usage(safe_sql, detected, converters)
         if raw_problem:
-            return fail(raw_problem)
+            return fail("raw_converted_column", raw_problem)
 
         try:
             functions = {c.sql_name: c.sql_function() for c in converters}
             df = execute_query(db_path, safe_sql, self.timeout_s, functions)
         except Exception as exc:  # sqlite3.Error, pandas wrapper errors, interrupts
-            return fail(f"Execution error: {exc}")
+            # executor.connect_readonly's progress handler aborts slow queries;
+            # SQLite reports that as "interrupted".
+            timed_out = str(exc).rstrip().endswith("interrupted")
+            label = "timeout" if timed_out else "sqlite_error"
+            return fail(label, f"Execution error: {exc}", exc)
 
         if df.empty:
             return fail(
+                "empty_result",
                 "The query ran but returned no rows. Check filter values, "
-                "joins and case sensitivity."
+                "joins and case sensitivity.",
             )
 
+        request_log.set_outcome(
+            "ok",
+            attempt=attempts,
+            rows=len(df),
+            truncated=len(df) >= self.max_rows,
+            **request_log.private(sql=safe_sql),
+        )
         trace.append(f"Attempt {attempts}: ok ({len(df)} rows)\n{safe_sql}")
         clean = df.astype(object).where(df.notna(), None)
         return {
@@ -386,6 +430,7 @@ class AgentNodes:
         enabled converter only touches columns it detects, so databases without such
         data are unaffected. The database is never written.
         """
+        request_log.set_outcome("nothing_to_convert")
         converters, detected = self._active(state)
         if not converters or not state.get("rows"):
             return {"conversions_applied": []}
@@ -395,6 +440,12 @@ class AgentNodes:
         everything = in_sql + applied
         if not everything:
             return {"conversions_applied": []}
+        request_log.set_outcome(
+            "converted",
+            converted=[
+                {"column": a.column, "converter": a.converter} for a in everything
+            ],
+        )
         update: dict = {"conversions_applied": [a.as_dict() for a in everything]}
         if applied:
             clean = out.astype(object).where(out.notna(), None)
@@ -426,15 +477,26 @@ class AgentNodes:
             shown=self.summary_rows,
             sample=sample,
         )
+        start = time.perf_counter()
         response = await self.llm.ainvoke([HumanMessage(content=prompt)])
+        llm_ms = round((time.perf_counter() - start) * 1000, 1)
         answer = str(response.content).strip()
         update: dict = {"answer": answer, "messages": [AIMessage(content=answer)]}
         identity = None
+        skipped = "history_off" if self.history_turns <= 0 else None
         if self.history_turns > 0:
             try:
                 identity = self._db_identity(state)
             except KeyError:  # upload cleaned up after the query ran: still answer
                 identity = None
+                skipped = "database_removed"
+        request_log.set_outcome(
+            "ok",
+            llm_ms=llm_ms,
+            row_cap_note=bool(state.get("truncated")),
+            history_saved=identity is not None,
+            **({"history_skipped_reason": skipped} if skipped else {}),
+        )
         if identity is not None:
             # Only successful turns reach summarize. Keep a bounded tail so the saved
             # state does not grow without limit; all databases share one list, and
@@ -465,6 +527,11 @@ class AgentNodes:
             f"I couldn't produce a working query after {state.get('attempts', 0)} "
             f"attempts. Last problem: {state.get('error')}"
         )
+        request_log.set_outcome(
+            "gave_up",
+            attempts=state.get("attempts", 0),
+            **request_log.private(error=state.get("error")),
+        )
         return {
             "answer": answer,
             "failed": True,
@@ -473,6 +540,7 @@ class AgentNodes:
 
     async def decline(self, state: AgentState) -> dict:
         """Request can't be answered read-only: no query, no rows, no retry."""
+        request_log.set_outcome("declined")
         return {
             "answer": DECLINE_MESSAGE,
             "declined": True,
@@ -484,11 +552,21 @@ class AgentNodes:
 
     # -- routing ---------------------------------------------------------
     def route_generate(self, state: AgentState) -> str:
-        return "decline" if state.get("declined") else "execute_sql"
+        decision = "decline" if state.get("declined") else "execute_sql"
+        request_log.log_event("route", **{"from": "generate_sql", "decision": decision})
+        return decision
 
     def route(self, state: AgentState) -> str:
         if not state.get("error"):
-            return "postprocess"
-        if state.get("attempts", 0) < self.max_attempts:
-            return "retry"
-        return "give_up"
+            decision = "postprocess"
+        elif state.get("attempts", 0) < self.max_attempts:
+            decision = "retry"
+        else:
+            decision = "give_up"
+        request_log.log_event(
+            "route",
+            **{"from": "execute_sql", "decision": decision},
+            attempt=state.get("attempts", 0),
+            max_attempts=self.max_attempts,
+        )
+        return decision

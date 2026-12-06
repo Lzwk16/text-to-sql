@@ -7,13 +7,20 @@ import uuid
 from pathlib import Path
 from typing import Callable, Dict, Optional
 
+from utils import request_log
+
 SQLITE_MAGIC = b"SQLite format 3\x00"
 ALLOWED_SUFFIXES = {".db", ".sqlite", ".sqlite3"}
 _UPLOAD_ID = re.compile(r"^[0-9a-f]{12}$")  # what add_upload() names its files
 
 
 class InvalidDatabase(Exception):
-    pass
+    """Rejected upload. ``reason`` is a short label for logs: suffix, size,
+    header or unreadable."""
+
+    def __init__(self, message: str, reason: str):
+        super().__init__(message)
+        self.reason = reason
 
 
 class DatabaseRegistry:
@@ -43,11 +50,13 @@ class DatabaseRegistry:
     def add_upload(self, filename: str, content: bytes) -> str:
         """Validate and store an uploaded database; return its ``db_id``."""
         if Path(filename).suffix.lower() not in ALLOWED_SUFFIXES:
-            raise InvalidDatabase("Only .db, .sqlite or .sqlite3 files are accepted.")
+            raise InvalidDatabase(
+                "Only .db, .sqlite or .sqlite3 files are accepted.", "suffix"
+            )
         if len(content) > self.max_bytes:
-            raise InvalidDatabase("File exceeds the upload size limit.")
+            raise InvalidDatabase("File exceeds the upload size limit.", "size")
         if not content.startswith(SQLITE_MAGIC):
-            raise InvalidDatabase("File is not a valid SQLite database.")
+            raise InvalidDatabase("File is not a valid SQLite database.", "header")
 
         db_id = uuid.uuid4().hex[:12]
         path = self.upload_dir / f"{db_id}.db"  # never reuse the client filename
@@ -60,11 +69,17 @@ class DatabaseRegistry:
                 conn.close()
         except sqlite3.DatabaseError as exc:
             path.unlink(missing_ok=True)
-            raise InvalidDatabase(f"Database could not be opened: {exc}") from exc
+            raise InvalidDatabase(
+                f"Database could not be opened: {exc}", "unreadable"
+            ) from exc
 
         self._paths[db_id] = path
         self._last_used[db_id] = time.time()
         return db_id
+
+    @property
+    def upload_count(self) -> int:
+        return sum(1 for k in self._paths if k != "default")
 
     def resolve(self, db_id: Optional[str]) -> Path:
         key = db_id or self.default_id
@@ -111,4 +126,6 @@ class DatabaseRegistry:
             self._last_used.pop(db_id, None)
             if self.on_remove:
                 self.on_remove(db_id)
+        if removed:
+            request_log.log_event("cleanup", removed=removed)
         return removed

@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -9,11 +10,12 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from pydantic import BaseModel
 
+from utils import request_log
 from utils.db_registry import DatabaseRegistry, InvalidDatabase
 from src.sql_agent.graph import build_graph
 from utils.llm import build_llm
@@ -52,6 +54,7 @@ class ChatResponse(BaseModel):
     conversions_applied: List[Dict[str, str]] = []
     attempts: int
     trace: List[str]
+    timings: List[Dict[str, Any]] = []  # [{"step", "ms"}] per graph step, in order
 
 
 def load_config(path: str = "utils/config.yaml") -> dict:
@@ -78,6 +81,9 @@ def create_app(config_path: str = "utils/config.yaml", llm=None) -> FastAPI:
         raise ValueError(
             "max_attempts moved from 'guardrails' to 'agent_loop' in the config."
         )
+    log_cfg = cfg.get("logging") or {}
+    request_log.configure(log_cfg.get("level", "INFO"))
+    log_questions = bool(log_cfg.get("log_questions", False))
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -101,6 +107,15 @@ def create_app(config_path: str = "utils/config.yaml", llm=None) -> FastAPI:
         )
         ckpt = Path(cfg.get("checkpoint_db", "data/checkpoints.db"))
         ckpt.parent.mkdir(parents=True, exist_ok=True)
+        request_log.log_event(
+            "startup",
+            model=cfg["llm"].get("model_name"),
+            provider=cfg["llm"].get("model_provider", "groq"),
+            max_attempts=nodes.max_attempts,
+            history_turns=nodes.history_turns,
+            log_questions=log_questions,
+            uploads=registry.upload_count,
+        )
         async with AsyncSqliteSaver.from_conn_string(str(ckpt)) as saver:
             app.state.registry = registry
             app.state.provider = provider
@@ -117,6 +132,28 @@ def create_app(config_path: str = "utils/config.yaml", llm=None) -> FastAPI:
 
     app = FastAPI(title="Text-to-SQL Agent API", lifespan=lifespan)
 
+    @app.middleware("http")
+    async def log_requests(request: Request, call_next):
+        rid = request_log.request_id(request.headers.get("X-Request-ID"))
+        request.state.request_id = rid
+        # Seen by everything this request runs, including graph nodes.
+        request_log.bind(request_id=rid, log_questions=log_questions)
+        start = time.perf_counter()
+        status = 500  # stays 500 if the handler raises
+        try:
+            response = await call_next(request)
+            status = response.status_code
+            response.headers["X-Request-ID"] = rid
+            return response
+        finally:
+            request_log.log_event(
+                "request",
+                method=request.method,
+                path=request.url.path,
+                status=status,
+                duration_ms=round((time.perf_counter() - start) * 1000, 1),
+            )
+
     @app.get("/health")
     async def health():
         return {"status": "ok"}
@@ -129,10 +166,17 @@ def create_app(config_path: str = "utils/config.yaml", llm=None) -> FastAPI:
     async def upload_db(file: UploadFile = File(...)):
         registry: DatabaseRegistry = app.state.registry
         content = await file.read(registry.max_bytes + 1)
+        size_mb = round(len(content) / 1024 / 1024, 2)
         try:
             db_id = registry.add_upload(file.filename or "", content)
         except InvalidDatabase as exc:
+            request_log.log_event(
+                "upload", outcome="rejected", reason=exc.reason, size_mb=size_mb
+            )
             raise HTTPException(status_code=400, detail=str(exc))
+        request_log.log_event(
+            "upload", outcome="accepted", db_id=db_id, size_mb=size_mb
+        )
         registry.cleanup_expired()
         return {"db_id": db_id}
 
@@ -156,12 +200,13 @@ def create_app(config_path: str = "utils/config.yaml", llm=None) -> FastAPI:
         }
 
     @app.post("/chat", response_model=ChatResponse)
-    async def chat(req: ChatRequest):
+    async def chat(req: ChatRequest, request: Request):
         try:
             app.state.registry.resolve(req.db_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         thread_id = req.thread_id or f"session_{uuid.uuid4().hex[:8]}"
+        request_log.bind(thread_id=thread_id)
         try:
             conversions = (
                 pp_defaults
@@ -190,15 +235,33 @@ def create_app(config_path: str = "utils/config.yaml", llm=None) -> FastAPI:
             "conversions_applied": [],
             "answer": "",
             "trace": [],
+            "timings": [],
         }
         try:
             final = await app.state.graph.ainvoke(
                 inputs, config={"configurable": {"thread_id": thread_id}}
             )
         except Exception as exc:
+            request_log.log_event(
+                "error",
+                error_type=type(exc).__name__,
+                **request_log.private(error=str(exc)),
+            )
             raise HTTPException(status_code=500, detail=f"Workflow failed: {exc}")
 
         rows, columns = final.get("rows", []), final.get("columns", [])
+        timings = final.get("timings", [])
+        outcome = {
+            "db_id": req.db_id,
+            "attempts": final.get("attempts", 0),
+            "failed": final.get("failed", False),
+            "declined": final.get("declined", False),
+            "rows": len(rows),
+            "timings": timings,
+        }
+        if log_questions:  # off by default: questions and SQL reveal user data
+            outcome.update(question=req.message, sql=final.get("sql", ""))
+        request_log.log_event("chat", **outcome)
         return ChatResponse(
             thread_id=thread_id,
             answer=final.get("answer", ""),
@@ -211,6 +274,7 @@ def create_app(config_path: str = "utils/config.yaml", llm=None) -> FastAPI:
             conversions_applied=final.get("conversions_applied", []),
             attempts=final.get("attempts", 0),
             trace=final.get("trace", []),
+            timings=timings,
         )
 
     return app
