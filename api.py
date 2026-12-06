@@ -82,7 +82,10 @@ def create_app(config_path: str = "utils/config.yaml", llm=None) -> FastAPI:
             "max_attempts moved from 'guardrails' to 'agent_loop' in the config."
         )
     log_cfg = cfg.get("logging") or {}
-    request_log.configure(log_cfg.get("level", "INFO"))
+    request_log.configure(
+        log_cfg.get("level", "INFO"),
+        enabled=request_log.resolve_enabled(log_cfg.get("enabled", True)),
+    )
     log_questions = bool(log_cfg.get("log_questions", False))
 
     @asynccontextmanager

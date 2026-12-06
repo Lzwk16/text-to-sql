@@ -35,6 +35,7 @@ checkpoint_db: "data/checkpoints.db"
 # JSON log lines on stdout: one "request" event per HTTP request, one "chat" event
 # per /chat (ids, attempts, outcome, row count, per-step timings).
 logging:
+   enabled: true # master switch for all JSON events; env LOGGING_ENABLED=true/false overrides
    level: "INFO"
    log_questions: false # true adds the question and SQL to "chat" events (user data)
 

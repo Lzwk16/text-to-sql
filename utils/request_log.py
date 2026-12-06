@@ -15,6 +15,7 @@ Record outcomes as short labels, never as free text.
 import contextvars
 import json
 import logging
+import os
 import re
 import sys
 import uuid
@@ -35,7 +36,31 @@ _step: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar
 )
 
 
-def configure(level: str = "INFO") -> None:
+_enabled = True
+
+_ENV_SWITCH = "LOGGING_ENABLED"
+_TRUE = {"1", "true", "yes", "on"}
+_FALSE = {"0", "false", "no", "off"}
+
+
+def resolve_enabled(configured: bool) -> bool:
+    """The master switch: ``LOGGING_ENABLED`` (if set) overrides the config, so a
+    deployment can turn logging on or off without a new image."""
+    raw = os.environ.get(_ENV_SWITCH)
+    if raw is None or not raw.strip():
+        return bool(configured)
+    value = raw.strip().lower()
+    if value in _TRUE:
+        return True
+    if value in _FALSE:
+        return False
+    raise ValueError(f"{_ENV_SWITCH} must be true or false, got {raw!r}")
+
+
+def configure(level: str = "INFO", enabled: bool = True) -> None:
+    """``enabled=False`` silences every event; request IDs and timings still work."""
+    global _enabled
+    _enabled = enabled
     logger.setLevel(level.upper())
     if not any(getattr(h, "_text_to_sql", False) for h in logger.handlers):
         handler = logging.StreamHandler(sys.stdout)
@@ -61,6 +86,8 @@ def private(**fields: Any) -> Dict[str, Any]:
 
 
 def log_event(event: str, **fields: Any) -> None:
+    if not _enabled:
+        return
     ctx = {k: v for k, v in _request.get().items() if k != "log_questions"}
     logger.info(json.dumps({"event": event, **ctx, **fields}, default=str))
 

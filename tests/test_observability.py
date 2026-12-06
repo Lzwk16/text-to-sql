@@ -435,3 +435,66 @@ def test_embedding_model_load_is_logged_once(fk_db, caplog):
     assert load["model"] == "all-MiniLM-L6-v2" and load["ms"] > 0
     [cache] = events(caplog, "schema_cache")
     assert cache["tables"] == 12 and cache["mode"] == "hybrid"
+
+
+# ---- master switch (logging.enabled / LOGGING_ENABLED) ----
+
+
+def our_records(caplog):
+    return [rec for rec in caplog.records if rec.name == LOGGER]
+
+
+def test_disabled_logging_emits_nothing_but_keeps_ids_and_timings(
+    make_client, caplog, shop_db
+):
+    caplog.set_level(logging.INFO, logger=LOGGER)
+    responses = ["SELECT nope FROM customers", GOOD_SQL, "Ann and Bob."]
+    with make_client(responses, logging={"enabled": False}) as c:
+        up = c.post("/upload-db", files={"file": ("a.db", shop_db.read_bytes())})
+        c.post("/upload-db", files={"file": ("b.db", b"not sqlite at all")})
+        r = c.post("/chat", json={"message": "names"})
+    assert up.status_code == 200 and r.status_code == 200
+    assert our_records(caplog) == []
+    # The switch silences logs only: the API response is unchanged.
+    assert re.fullmatch(r"[0-9a-f]{32}", r.headers["X-Request-ID"])
+    assert [t["step"] for t in r.json()["timings"]][-2:] == ["postprocess", "summarize"]
+
+
+def test_disabled_logging_skips_failing_node_events(make_client, caplog):
+    caplog.set_level(logging.INFO, logger=LOGGER)
+    with make_client([], llm=BoomLLM(), logging={"enabled": False}) as c:
+        r = c.post("/chat", json={"message": "names"})
+    assert r.status_code == 500
+    assert our_records(caplog) == []
+
+
+def test_env_var_turns_logging_off_over_config(make_client, caplog, monkeypatch):
+    monkeypatch.setenv("LOGGING_ENABLED", "false")
+    caplog.set_level(logging.INFO, logger=LOGGER)
+    with make_client(["x"], logging={"enabled": True}) as c:
+        c.get("/health")
+    assert our_records(caplog) == []
+
+
+def test_env_var_turns_logging_on_over_config(make_client, caplog, monkeypatch):
+    monkeypatch.setenv("LOGGING_ENABLED", "true")
+    caplog.set_level(logging.INFO, logger=LOGGER)
+    with make_client(["x"], logging={"enabled": False}) as c:
+        c.get("/health")
+    assert events(caplog, "startup") and events(caplog, "request")
+
+
+def test_invalid_env_value_fails_startup(make_client, monkeypatch):
+    monkeypatch.setenv("LOGGING_ENABLED", "maybe")
+    with pytest.raises(ValueError, match="LOGGING_ENABLED"):
+        make_client(["x"])
+
+
+def test_new_app_with_logging_on_logs_again(make_client, caplog):
+    caplog.set_level(logging.INFO, logger=LOGGER)
+    with make_client(["x"], logging={"enabled": False}) as c:
+        c.get("/health")
+    assert our_records(caplog) == []
+    with make_client(["x"]) as c:  # enabled by default
+        c.get("/health")
+    assert events(caplog, "startup") and events(caplog, "request")

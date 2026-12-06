@@ -125,7 +125,7 @@ Edit `utils/config.yaml` for everything else:
 | `agent_loop` | `max_attempts`: SQL generation attempts per question. `history_turns`: earlier turns shown to the model for follow-up questions (default 5, `0` turns it off). |
 | `uploads` | `dir`, `max_mb`, `ttl_hours` (uploads unused for this long are deleted), `cleanup_interval_min` (how often the server checks for expired uploads). |
 | `checkpoint_db` | SQLite file for conversation history. |
-| `logging` | `level` (default `INFO`) and `log_questions` (default `false`). See Logging below. |
+| `logging` | `enabled` (master switch, default `true`; env `LOGGING_ENABLED` overrides), `level` (default `INFO`) and `log_questions` (default `false`). See Logging below. |
 | `postprocess` | `default_enabled` converters and per-converter settings: currency rates, unit targets, duration target, date order. |
 
 Uploaded databases aren't lost when the server restarts. On startup, the server reloads them from `uploads.dir`, so existing `db_id` values still work.
@@ -241,6 +241,8 @@ Runs the agent for one question. An unknown `db_id` returns 404, an unknown conv
 ## Logging
 
 The API writes one JSON object per line to stdout, which `docker compose logs` and AWS CloudWatch collect as-is.
+
+**Master switch.** `logging.enabled: false` in `utils/config.yaml` turns off every event below. The environment variable `LOGGING_ENABLED=true` or `false` overrides the config, so Docker (`.env`) or ECS can switch it without a new image; any other value stops the API at startup. Turning logging off leaves the API unchanged: responses still carry `X-Request-ID` and `/chat` still returns `timings`. Uvicorn's own access and error lines are separate and stay on.
 
 Every event from one request carries that request's `request_id`, and `/chat` events also carry `thread_id`, so one filter on `request_id` shows a whole question from start to finish.
 
